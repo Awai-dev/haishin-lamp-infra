@@ -1,0 +1,217 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: Read-only 15-minute GuardDuty delivery monitoring for the reviewed 17 regions
+Parameters:
+  AlertTopicArn:
+    Type: String
+    AllowedPattern: '^arn:aws:sns:ap-northeast-1:\d{12}:haishin-lamp-guardduty-alerts$'
+  MonitoringEnabled:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+  MonitoredRegions:
+    Type: CommaDelimitedList
+    Default: ap-northeast-1,ap-northeast-2,ap-northeast-3,ap-south-1,ap-southeast-1,ap-southeast-2,ca-central-1,eu-central-1,eu-north-1,eu-west-1,eu-west-2,eu-west-3,sa-east-1,us-east-1,us-east-2,us-west-1,us-west-2
+Conditions:
+  MonitoringActive: !Equals [!Ref MonitoringEnabled, "true"]
+Resources:
+  MonitorLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /aws/lambda/haishin-lamp-guardduty-delivery-monitor
+      RetentionInDays: 14
+  MonitorRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: ReadOnlyReviewedDeliveryMetadata
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: cloudwatch:GetMetricStatistics
+                Resource: "*"
+                Condition:
+                  StringEquals:
+                    aws:RequestedRegion: !Ref MonitoredRegions
+              - Effect: Allow
+                Action: sqs:GetQueueAttributes
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:sqs:ap-northeast-1:${AWS::AccountId}:haishin-lamp-guardduty-delivery-dlq"
+                  - !Sub "arn:${AWS::Partition}:sqs:ap-northeast-2:${AWS::AccountId}:haishin-lamp-guardduty-delivery-dlq"
+                  - !Sub "arn:${AWS::Partition}:sqs:ap-northeast-3:${AWS::AccountId}:haishin-lamp-guardduty-delivery-dlq"
+                  - !Sub "arn:${AWS::Partition}:sqs:ap-south-1:${AWS::AccountId}:haishin-lamp-guardduty-delivery-dlq"
+                  - !Sub "arn:${AWS::Partition}:sqs:ap-southeast-1:${AWS::AccountId}:haishin-lamp-guardduty-delivery-dlq"
+                  - !Sub "arn:${AWS::Partition}:sqs:ap-southeast-2:${AWS::AccountId}:haishin-lamp-guardduty-delivery-dlq"
+                  - !Sub "arn:${AWS::Partition}:sqs:ca-central-1:${AWS::AccountId}:haishin-lamp-guardduty-delivery-dlq"
+                  - !Sub "arn:${AWS::Partition}:sqs:eu-central-1:${AWS::AccountId}:haishin-lamp-guardduty-delivery-dlq"
+                  - !Sub "arn:${AWS::Partition}:sqs:eu-north-1:${AWS::AccountId}:haishin-lamp-guardduty-delivery-dlq"
+                  - !Sub "arn:${AWS::Partition}:sqs:eu-west-1:${AWS::AccountId}:haishin-lamp-guardduty-delivery-dlq"
+                  - !Sub "arn:${AWS::Partition}:sqs:eu-west-2:${AWS::AccountId}:haishin-lamp-guardduty-delivery-dlq"
+                  - !Sub "arn:${AWS::Partition}:sqs:eu-west-3:${AWS::AccountId}:haishin-lamp-guardduty-delivery-dlq"
+                  - !Sub "arn:${AWS::Partition}:sqs:sa-east-1:${AWS::AccountId}:haishin-lamp-guardduty-delivery-dlq"
+                  - !Sub "arn:${AWS::Partition}:sqs:us-east-1:${AWS::AccountId}:haishin-lamp-guardduty-delivery-dlq"
+                  - !Sub "arn:${AWS::Partition}:sqs:us-east-2:${AWS::AccountId}:haishin-lamp-guardduty-delivery-dlq"
+                  - !Sub "arn:${AWS::Partition}:sqs:us-west-1:${AWS::AccountId}:haishin-lamp-guardduty-delivery-dlq"
+                  - !Sub "arn:${AWS::Partition}:sqs:us-west-2:${AWS::AccountId}:haishin-lamp-guardduty-delivery-dlq"
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt MonitorLogGroup.Arn
+  MonitorFunction:
+    Type: AWS::Serverless::Function
+    DependsOn: MonitorLogGroup
+    Properties:
+      FunctionName: haishin-lamp-guardduty-delivery-monitor
+      CodeUri: backend-security-monitoring/
+      Handler: index.handler
+      Runtime: nodejs24.x
+      MemorySize: 256
+      Timeout: 120
+      Role: !GetAtt MonitorRole.Arn
+      LoggingConfig:
+        LogFormat: Text
+      Environment:
+        Variables:
+          HOME_REGION: !Ref AWS::Region
+          ACCOUNT_ID: !Ref AWS::AccountId
+          MONITORED_REGIONS: !Join [",", !Ref MonitoredRegions]
+  MonitorSchedule:
+    Type: AWS::Events::Rule
+    DependsOn: MonitorInvokePermission
+    Properties:
+      Name: haishin-lamp-guardduty-delivery-monitor
+      ScheduleExpression: rate(15 minutes)
+      State: !If [MonitoringActive, ENABLED, DISABLED]
+      Targets:
+        - Id: DeliveryMonitor
+          Arn: !GetAtt MonitorFunction.Arn
+          RetryPolicy:
+            MaximumEventAgeInSeconds: 120
+            MaximumRetryAttempts: 2
+  MonitorInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref MonitorFunction
+      Principal: events.amazonaws.com
+      SourceAccount: !Ref AWS::AccountId
+      SourceArn: !Sub "arn:${AWS::Partition}:events:${AWS::Region}:${AWS::AccountId}:rule/haishin-lamp-guardduty-delivery-monitor"
+  MonitorEventInvokeConfig:
+    Type: AWS::Lambda::EventInvokeConfig
+    Properties:
+      FunctionName: !Ref MonitorFunction
+      Qualifier: $LATEST
+      MaximumEventAgeInSeconds: 120
+      MaximumRetryAttempts: 0
+  DeliveryRiskAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: MonitoringActive
+    Properties:
+      AlarmName: haishin-lamp-guardduty-delivery-risk
+      AlarmDescription: A reviewed GuardDuty rule had a permanent delivery or DLQ delivery failure in the rolling 24-hour window; investigate regional scan logs
+      Namespace: HaishinLamp/SecurityDelivery
+      MetricName: DeliveryRisk
+      Dimensions: [{Name: Application, Value: haishin-lamp}]
+      Statistic: Maximum
+      Period: 900
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: ignore
+      ActionsEnabled: !If [MonitoringActive, true, false]
+      AlarmActions: [!Ref AlertTopicArn]
+  BacklogAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: MonitoringActive
+    Properties:
+      AlarmName: haishin-lamp-guardduty-delivery-backlog
+      AlarmDescription: GuardDuty delivery DLQ backlog persists across two 15-minute evaluations; filters isolated approximate-count spikes; manual investigation required, no automatic redrive
+      Namespace: HaishinLamp/SecurityDelivery
+      MetricName: DlqBacklog
+      Dimensions: [{Name: Application, Value: haishin-lamp}]
+      Statistic: Maximum
+      Period: 900
+      EvaluationPeriods: 2
+      DatapointsToAlarm: 2
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: ignore
+      ActionsEnabled: !If [MonitoringActive, true, false]
+      AlarmActions: [!Ref AlertTopicArn]
+  MonitorErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: MonitoringActive
+    Properties:
+      AlarmName: haishin-lamp-guardduty-delivery-scan-errors
+      AlarmDescription: One or more regional delivery checks failed or were incomplete; do not interpret missing checks as healthy
+      Namespace: HaishinLamp/SecurityDelivery
+      MetricName: MonitorErrors
+      Dimensions: [{Name: Application, Value: haishin-lamp}]
+      Statistic: Maximum
+      Period: 900
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: ignore
+      ActionsEnabled: !If [MonitoringActive, true, false]
+      AlarmActions: [!Ref AlertTopicArn]
+  MonitorHeartbeatAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: MonitoringActive
+    Properties:
+      AlarmName: haishin-lamp-guardduty-delivery-heartbeat
+      AlarmDescription: No completed monitoring execution telemetry for two 15-minute periods; check schedule, Lambda, IAM, and log ingestion
+      Namespace: HaishinLamp/SecurityDelivery
+      MetricName: Heartbeat
+      Dimensions: [{Name: Application, Value: haishin-lamp}]
+      Statistic: Maximum
+      Period: 900
+      EvaluationPeriods: 2
+      DatapointsToAlarm: 2
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      ActionsEnabled: !If [MonitoringActive, true, false]
+      AlarmActions: [!Ref AlertTopicArn]
+  MonitorLambdaErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: MonitoringActive
+    Properties:
+      AlarmName: haishin-lamp-guardduty-delivery-lambda-errors
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions: [{Name: FunctionName, Value: !Ref MonitorFunction}]
+      Statistic: Sum
+      Period: 900
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      ActionsEnabled: !If [MonitoringActive, true, false]
+      AlarmActions: [!Ref AlertTopicArn]
+  MonitorLambdaThrottlesAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: MonitoringActive
+    Properties:
+      AlarmName: haishin-lamp-guardduty-delivery-lambda-throttles
+      Namespace: AWS/Lambda
+      MetricName: Throttles
+      Dimensions: [{Name: FunctionName, Value: !Ref MonitorFunction}]
+      Statistic: Sum
+      Period: 900
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      ActionsEnabled: !If [MonitoringActive, true, false]
+      AlarmActions: [!Ref AlertTopicArn]
+Outputs:
+  MonitorFunctionName:
+    Value: !Ref MonitorFunction

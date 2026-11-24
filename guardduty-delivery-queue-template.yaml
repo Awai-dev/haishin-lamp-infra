@@ -1,0 +1,54 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: Retain undelivered GuardDuty events in their source region without changing detectors or rules
+Parameters:
+  RuleName:
+    Type: String
+    AllowedValues:
+      - haishin-lamp-guardduty-medium-high-critical
+      - haishin-lamp-guardduty-forward-ap-northeast-1
+Resources:
+  DeliveryFailureQueue:
+    Type: AWS::SQS::Queue
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      QueueName: haishin-lamp-guardduty-delivery-dlq
+      SqsManagedSseEnabled: true
+      MessageRetentionPeriod: 1209600
+      VisibilityTimeout: 120
+      Tags:
+        - Key: Application
+          Value: haishin-lamp
+        - Key: Purpose
+          Value: guardduty-delivery-protection
+  DeliveryFailureQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues: [!Ref DeliveryFailureQueue]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowOnlyThisGuardDutyRule
+            Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action: sqs:SendMessage
+            Resource: !GetAtt DeliveryFailureQueue.Arn
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+              ArnEquals:
+                aws:SourceArn: !Sub "arn:${AWS::Partition}:events:${AWS::Region}:${AWS::AccountId}:rule/${RuleName}"
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: sqs:*
+            Resource: !GetAtt DeliveryFailureQueue.Arn
+            Condition:
+              Bool:
+                aws:SecureTransport: false
+Outputs:
+  DeliveryQueueArn:
+    Value: !GetAtt DeliveryFailureQueue.Arn
+  DeliveryQueueUrl:
+    Value: !Ref DeliveryFailureQueue

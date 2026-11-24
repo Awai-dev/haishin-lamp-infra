@@ -1,0 +1,536 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: Isolated SES inbound processing and anomaly alerts for Haishin Lamp DMARC aggregate reports
+
+Parameters:
+  HostedZoneId:
+    Type: String
+    AllowedPattern: '^Z[A-Z0-9]+$'
+  ReportDomain:
+    Type: String
+    Default: reports.awai-apps.com
+    AllowedPattern: '^(?=.{1,253}$)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$'
+  ReportMailbox:
+    Type: String
+    Default: dmarc@reports.awai-apps.com
+    AllowedPattern: '^[^\s@]+@[^\s@]+\.[^\s@]+$'
+  PolicyDomain:
+    Type: String
+    Default: notify.awai-apps.com
+    AllowedPattern: '^(?=.{1,253}$)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$'
+  OperationalAlertTopicArn:
+    Type: String
+    AllowedPattern: '^arn:[A-Za-z0-9-]+:sns:[A-Za-z0-9-]+:[0-9]{12}:[A-Za-z0-9_.-]+$'
+  ReceiptRuleSetName:
+    Type: String
+    Default: haishin-lamp-dmarc
+    AllowedPattern: '^[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,62}[A-Za-z0-9])?$'
+  ReceiptRuleName:
+    Type: String
+    Default: dmarc-aggregate
+    AllowedPattern: '^[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,62}[A-Za-z0-9])?$'
+  DailyAlertLimit:
+    Type: Number
+    Default: 3
+    MinValue: 1
+    MaxValue: 10
+
+Globals:
+  Function:
+    Runtime: nodejs24.x
+    Architectures: [arm64]
+    MemorySize: 256
+    Timeout: 30
+
+Resources:
+  DmarcReportBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      VersioningConfiguration:
+        Status: Enabled
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireUnprocessedRawReports
+            Status: Enabled
+            Prefix: incoming/
+            ExpirationInDays: 7
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 1
+          - Id: RemoveExpiredIncomingDeleteMarkers
+            Status: Enabled
+            Prefix: incoming/
+            ExpiredObjectDeleteMarker: true
+          - Id: ExpireReceiptMarkers
+            Status: Enabled
+            Prefix: receipts/
+            ExpirationInDays: 7
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 1
+          - Id: RemoveExpiredReceiptDeleteMarkers
+            Status: Enabled
+            Prefix: receipts/
+            ExpiredObjectDeleteMarker: true
+          - Id: ExpireNormalizedSummaries
+            Status: Enabled
+            Prefix: summaries/
+            ExpirationInDays: 400
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 30
+          - Id: ExpireAlertBudgetMarkers
+            Status: Enabled
+            Prefix: alert-budget/
+            ExpirationInDays: 35
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 7
+          - Id: AbortIncompleteMultipartUploads
+            Status: Enabled
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 1
+      Tags:
+        - Key: Application
+          Value: haishin-lamp
+        - Key: DataClass
+          Value: dmarc-aggregate-reports
+
+  DmarcReportBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref DmarcReportBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowOnlyThisSesReceiptRuleToWrite
+            Effect: Allow
+            Principal:
+              Service: ses.amazonaws.com
+            Action: s3:PutObject
+            Resource: !Sub "${DmarcReportBucket.Arn}/incoming/*"
+            Condition:
+              StringEquals:
+                AWS:SourceAccount: !Ref AWS::AccountId
+                AWS:SourceArn: !Sub "arn:${AWS::Partition}:ses:${AWS::Region}:${AWS::AccountId}:receipt-rule-set/${ReceiptRuleSetName}:receipt-rule/${ReceiptRuleName}"
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: s3:*
+            Resource:
+              - !GetAtt DmarcReportBucket.Arn
+              - !Sub "${DmarcReportBucket.Arn}/*"
+            Condition:
+              Bool:
+                aws:SecureTransport: false
+
+  DmarcProcessorDlq:
+    Type: AWS::SQS::Queue
+    Properties:
+      SqsManagedSseEnabled: true
+      MessageRetentionPeriod: 1209600
+      Tags:
+        - Key: Application
+          Value: haishin-lamp
+
+  DmarcProcessorDlqPolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues: [!Ref DmarcProcessorDlq]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: sqs:*
+            Resource: !GetAtt DmarcProcessorDlq.Arn
+            Condition:
+              Bool:
+                aws:SecureTransport: false
+
+  DmarcIngressFilterExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: DmarcIngressFilterLogsOnly
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: WriteOnlyOwnLambdaLogs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${AWS::StackName}-ingress-filter:*"
+      Tags:
+        - Key: Application
+          Value: haishin-lamp
+
+  DmarcProcessorExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: DmarcProcessorLeastPrivilege
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: WriteOnlyOwnLambdaLogs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${AWS::StackName}-report-processor:*"
+              - Sid: ReadAndDeleteOnlyRawDmarcReports
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:GetObjectVersion
+                  - s3:DeleteObject
+                  - s3:DeleteObjectVersion
+                Resource: !Sub "${DmarcReportBucket.Arn}/incoming/*"
+              - Sid: ReadAndWriteOnlyDmarcSummaries
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                Resource: !Sub "${DmarcReportBucket.Arn}/summaries/*"
+              - Sid: ReadAndWriteOnlyReceiptMarkers
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                Resource: !Sub "${DmarcReportBucket.Arn}/receipts/*"
+              - Sid: ManageOnlyDailyAlertBudgetMarkers
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:DeleteObject
+                Resource: !Sub "${DmarcReportBucket.Arn}/alert-budget/*"
+              - Sid: PublishOnlyToExistingOperationalAlerts
+                Effect: Allow
+                Action: sns:Publish
+                Resource: !Ref OperationalAlertTopicArn
+              - Sid: SendOnlyToOwnDeadLetterQueue
+                Effect: Allow
+                Action: sqs:SendMessage
+                Resource: !GetAtt DmarcProcessorDlq.Arn
+      Tags:
+        - Key: Application
+          Value: haishin-lamp
+
+  DmarcIngressFilterFunction:
+    Type: AWS::Serverless::Function
+    DependsOn: DmarcIngressFilterLogGroup
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-ingress-filter"
+      CodeUri: backend-dmarc-filter/
+      Handler: index.handler
+      Description: Rejects non-DMARC traffic before SES stores raw messages
+      Role: !GetAtt DmarcIngressFilterExecutionRole.Arn
+      MemorySize: 128
+      Timeout: 5
+      Environment:
+        Variables:
+          DMARC_REPORT_RECIPIENT: !Ref ReportMailbox
+      LoggingConfig:
+        LogFormat: JSON
+        ApplicationLogLevel: INFO
+        SystemLogLevel: WARN
+      Tags:
+        Application: haishin-lamp
+
+  DmarcIngressFilterLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-ingress-filter"
+      RetentionInDays: 30
+
+  DmarcReportProcessorFunction:
+    Type: AWS::Serverless::Function
+    DependsOn: DmarcProcessorLogGroup
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-report-processor"
+      CodeUri: backend-dmarc/
+      Handler: dmarc/index.handler
+      Description: Parses authenticated DMARC reports and publishes rate-limited anomaly alerts
+      Role: !GetAtt DmarcProcessorExecutionRole.Arn
+      DeadLetterQueue:
+        Type: SQS
+        TargetArn: !GetAtt DmarcProcessorDlq.Arn
+      EventInvokeConfig:
+        MaximumEventAgeInSeconds: 3600
+        MaximumRetryAttempts: 2
+      Environment:
+        Variables:
+          DMARC_REPORT_BUCKET: !Ref DmarcReportBucket
+          DMARC_INCOMING_PREFIX: incoming/
+          DMARC_RECEIPT_PREFIX: receipts/
+          DMARC_SUMMARY_PREFIX: summaries/
+          DMARC_ALERT_BUDGET_PREFIX: alert-budget/
+          DMARC_REPORT_RECIPIENT: !Ref ReportMailbox
+          DMARC_POLICY_DOMAIN: !Ref PolicyDomain
+          DMARC_DAILY_ALERT_LIMIT: !Ref DailyAlertLimit
+          OPERATIONAL_ALERT_TOPIC_ARN: !Ref OperationalAlertTopicArn
+      LoggingConfig:
+        LogFormat: JSON
+        ApplicationLogLevel: INFO
+        SystemLogLevel: WARN
+      Tags:
+        Application: haishin-lamp
+
+  DmarcProcessorLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-report-processor"
+      RetentionInDays: 90
+
+  DmarcSesInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref DmarcReportProcessorFunction
+      Principal: ses.amazonaws.com
+      SourceAccount: !Ref AWS::AccountId
+      SourceArn: !Sub "arn:${AWS::Partition}:ses:${AWS::Region}:${AWS::AccountId}:receipt-rule-set/${ReceiptRuleSetName}:receipt-rule/${ReceiptRuleName}"
+
+  DmarcIngressFilterSesInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref DmarcIngressFilterFunction
+      Principal: ses.amazonaws.com
+      SourceAccount: !Ref AWS::AccountId
+      SourceArn: !Sub "arn:${AWS::Partition}:ses:${AWS::Region}:${AWS::AccountId}:receipt-rule-set/${ReceiptRuleSetName}:receipt-rule/${ReceiptRuleName}"
+
+  DmarcReceiptRuleSet:
+    Type: AWS::SES::ReceiptRuleSet
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      RuleSetName: !Ref ReceiptRuleSetName
+
+  DmarcReceiptRule:
+    Type: AWS::SES::ReceiptRule
+    DependsOn:
+      - DmarcReportBucketPolicy
+      - DmarcSesInvokePermission
+      - DmarcIngressFilterSesInvokePermission
+    Properties:
+      RuleSetName: !Ref DmarcReceiptRuleSet
+      Rule:
+        Name: !Ref ReceiptRuleName
+        Enabled: true
+        ScanEnabled: true
+        TlsPolicy: Optional
+        Recipients:
+          - !Ref ReportMailbox
+        Actions:
+          - LambdaAction:
+              FunctionArn: !GetAtt DmarcIngressFilterFunction.Arn
+              InvocationType: RequestResponse
+          - S3Action:
+              BucketName: !Ref DmarcReportBucket
+              ObjectKeyPrefix: incoming/
+          - LambdaAction:
+              FunctionArn: !GetAtt DmarcReportProcessorFunction.Arn
+              InvocationType: Event
+          - StopAction:
+              Scope: RuleSet
+
+  DmarcReportsMxRecord:
+    Type: AWS::Route53::RecordSet
+    DependsOn: DmarcReceiptRule
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !Ref ReportDomain
+      Type: MX
+      TTL: "300"
+      ResourceRecords:
+        - !Sub "10 inbound-smtp.${AWS::Region}.amazonaws.com."
+
+  DmarcProcessorErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: DMARC report processor returned an error
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref DmarcReportProcessorFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref OperationalAlertTopicArn]
+
+  DmarcProcessorThrottleAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: DMARC report processor was throttled
+      Namespace: AWS/Lambda
+      MetricName: Throttles
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref DmarcReportProcessorFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref OperationalAlertTopicArn]
+
+  DmarcProcessorDeadLetterErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Lambda could not send a failed DMARC event to its dead-letter queue
+      Namespace: AWS/Lambda
+      MetricName: DeadLetterErrors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref DmarcReportProcessorFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref OperationalAlertTopicArn]
+
+  DmarcSesReceivedBurstAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Public DMARC mailbox received at least 25 messages in 5 minutes
+      Namespace: AWS/SES
+      MetricName: Received
+      Dimensions:
+        - Name: RuleName
+          Value: !Ref DmarcReceiptRule
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 25
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref OperationalAlertTopicArn]
+
+  DmarcSesReceivedHourlyAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Public DMARC mailbox received at least 50 messages in one hour
+      Namespace: AWS/SES
+      MetricName: Received
+      Dimensions:
+        - Name: RuleName
+          Value: !Ref DmarcReceiptRule
+      Statistic: Sum
+      Period: 3600
+      EvaluationPeriods: 1
+      Threshold: 50
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref OperationalAlertTopicArn]
+
+  DmarcProcessorDlqAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: A DMARC processor event is waiting in the dead-letter queue
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt DmarcProcessorDlq.QueueName
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref OperationalAlertTopicArn]
+
+  DmarcSesPublishFailureAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: SES could not execute the DMARC receipt rule and will retry
+      Namespace: AWS/SES
+      MetricName: PublishFailure
+      Dimensions:
+        - Name: RuleName
+          Value: !Ref DmarcReceiptRule
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref OperationalAlertTopicArn]
+
+  DmarcSesPublishExpiredAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: SES permanently stopped retrying a failed DMARC receipt rule
+      Namespace: AWS/SES
+      MetricName: PublishExpired
+      Dimensions:
+        - Name: RuleName
+          Value: !Ref DmarcReceiptRule
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref OperationalAlertTopicArn]
+
+Outputs:
+  ReportMailbox:
+    Description: Address to place in the DMARC rua tag after end-to-end testing
+    Value: !Ref ReportMailbox
+  ReportDomain:
+    Value: !Ref ReportDomain
+  ReportBucketName:
+    Value: !Ref DmarcReportBucket
+  IngressFilterFunctionName:
+    Value: !Ref DmarcIngressFilterFunction
+  ProcessorFunctionName:
+    Value: !Ref DmarcReportProcessorFunction
+  ProcessorDlqUrl:
+    Value: !Ref DmarcProcessorDlq
+  ReceiptRuleSetName:
+    Value: !Ref DmarcReceiptRuleSet
+  ReceiptRuleName:
+    Value: !Ref DmarcReceiptRule
+  OperationalAlertTopicArn:
+    Value: !Ref OperationalAlertTopicArn

@@ -1,0 +1,276 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: Central CloudTrail archive and GuardDuty finding notifications for Haishin Lamp
+
+Parameters:
+  AlertEmail:
+    Type: String
+    AllowedPattern: '^[^\s@]+@[^\s@]+\.[^\s@]+$'
+    Description: Email address that receives medium-or-higher GuardDuty findings
+  TrailName:
+    Type: String
+    Default: haishin-lamp-security-audit
+    AllowedPattern: '^[A-Za-z0-9._-]{3,128}$'
+  GuardDutyDeliveryQueueArn:
+    Type: String
+    Default: ""
+    AllowedPattern: '^$|^arn:aws:sqs:ap-northeast-1:\d{12}:haishin-lamp-guardduty-delivery-dlq$'
+    Description: Preserve the separately managed central delivery DLQ on full deployments
+
+Conditions:
+  HasGuardDutyDeliveryQueue: !Not [!Equals [!Ref GuardDutyDeliveryQueueArn, ""]]
+
+Resources:
+  AuditLogKey:
+    Type: AWS::KMS::Key
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Description: Encrypts the dedicated Haishin Lamp CloudTrail archive
+      EnableKeyRotation: true
+      PendingWindowInDays: 30
+      KeyPolicy:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: EnableAccountAdministration
+            Effect: Allow
+            Principal:
+              AWS: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:root"
+            Action: "kms:*"
+            Resource: "*"
+          - Sid: AllowOnlyThisTrailToEncrypt
+            Effect: Allow
+            Principal:
+              Service: cloudtrail.amazonaws.com
+            Action: "kms:GenerateDataKey*"
+            Resource: "*"
+            Condition:
+              StringEquals:
+                aws:SourceArn: !Sub "arn:${AWS::Partition}:cloudtrail:${AWS::Region}:${AWS::AccountId}:trail/${TrailName}"
+              StringLike:
+                kms:EncryptionContext:aws:cloudtrail:arn: !Sub "arn:${AWS::Partition}:cloudtrail:*:${AWS::AccountId}:trail/*"
+          - Sid: AllowOnlyThisTrailToDescribeKey
+            Effect: Allow
+            Principal:
+              Service: cloudtrail.amazonaws.com
+            Action: kms:DescribeKey
+            Resource: "*"
+            Condition:
+              StringEquals:
+                aws:SourceArn: !Sub "arn:${AWS::Partition}:cloudtrail:${AWS::Region}:${AWS::AccountId}:trail/${TrailName}"
+
+  AuditLogKeyAlias:
+    Type: AWS::KMS::Alias
+    Properties:
+      AliasName: alias/haishin-lamp-cloudtrail
+      TargetKeyId: !Ref AuditLogKey
+
+  AuditLogBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: aws:kms
+              KMSMasterKeyID: !GetAtt AuditLogKey.Arn
+      ObjectLockEnabled: true
+      ObjectLockConfiguration:
+        ObjectLockEnabled: Enabled
+        Rule:
+          DefaultRetention:
+            Mode: GOVERNANCE
+            Days: 90
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      VersioningConfiguration:
+        Status: Enabled
+      LifecycleConfiguration:
+        Rules:
+          - Id: RetainAuditLogsForOneYear
+            Status: Enabled
+            ExpirationInDays: 365
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 365
+      Tags:
+        - Key: Application
+          Value: haishin-lamp
+        - Key: DataClass
+          Value: security-audit
+
+  AuditLogBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref AuditLogBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowCloudTrailAclCheck
+            Effect: Allow
+            Principal:
+              Service: cloudtrail.amazonaws.com
+            Action: s3:GetBucketAcl
+            Resource: !GetAtt AuditLogBucket.Arn
+            Condition:
+              StringEquals:
+                aws:SourceArn: !Sub "arn:${AWS::Partition}:cloudtrail:${AWS::Region}:${AWS::AccountId}:trail/${TrailName}"
+          - Sid: AllowCloudTrailWrite
+            Effect: Allow
+            Principal:
+              Service: cloudtrail.amazonaws.com
+            Action: s3:PutObject
+            Resource: !Sub "${AuditLogBucket.Arn}/AWSLogs/${AWS::AccountId}/*"
+            Condition:
+              StringEquals:
+                s3:x-amz-acl: bucket-owner-full-control
+                aws:SourceArn: !Sub "arn:${AWS::Partition}:cloudtrail:${AWS::Region}:${AWS::AccountId}:trail/${TrailName}"
+          - Sid: DenyUnencryptedTransport
+            Effect: Deny
+            Principal: "*"
+            Action: s3:*
+            Resource:
+              - !GetAtt AuditLogBucket.Arn
+              - !Sub "${AuditLogBucket.Arn}/*"
+            Condition:
+              Bool:
+                aws:SecureTransport: false
+          - Sid: DenyAuditLogDeletion
+            Effect: Deny
+            Principal: "*"
+            Action:
+              - s3:DeleteObject
+              - s3:DeleteObjectVersion
+            Resource: !Sub "${AuditLogBucket.Arn}/*"
+
+  AccountTrail:
+    Type: AWS::CloudTrail::Trail
+    DependsOn: AuditLogBucketPolicy
+    Properties:
+      TrailName: !Ref TrailName
+      S3BucketName: !Ref AuditLogBucket
+      KMSKeyId: !GetAtt AuditLogKey.Arn
+      IsLogging: true
+      IsMultiRegionTrail: true
+      IncludeGlobalServiceEvents: true
+      EnableLogFileValidation: true
+      EventSelectors:
+        - IncludeManagementEvents: true
+          ReadWriteType: All
+          ExcludeManagementEventSources: []
+      Tags:
+        - Key: Application
+          Value: haishin-lamp
+
+  GuardDutyAlertTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: haishin-lamp-guardduty-alerts
+      Tags:
+        - Key: Application
+          Value: haishin-lamp
+
+  GuardDutyAlertTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics: [!Ref GuardDutyAlertTopic]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowOnlyAccountEventBridge
+            Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action: sns:Publish
+            Resource: !Ref GuardDutyAlertTopic
+            Condition:
+              StringEquals:
+                AWS:SourceAccount: !Ref AWS::AccountId
+
+          - Sid: AllowGuardDutyDeliveryMonitorAlarms
+            Effect: Allow
+            Principal:
+              Service: cloudwatch.amazonaws.com
+            Action: sns:Publish
+            Resource: !Ref GuardDutyAlertTopic
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+              ArnLike:
+                aws:SourceArn: !Sub "arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:haishin-lamp-guardduty-delivery-*"
+
+  GuardDutyAlertSubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref GuardDutyAlertTopic
+      Protocol: email
+      Endpoint: !Ref AlertEmail
+
+  CentralEventBusPolicy:
+    Type: AWS::Events::EventBusPolicy
+    Properties:
+      StatementId: AllowOwnAccountGuardDutyForwarding
+      Action: events:PutEvents
+      Principal: !Ref AWS::AccountId
+
+  CrossRegionEventRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: haishin-lamp-guardduty-cross-region
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                AWS:SourceAccount: !Ref AWS::AccountId
+              ArnLike:
+                AWS:SourceArn: !Sub "arn:${AWS::Partition}:events:*:${AWS::AccountId}:rule/haishin-lamp-guardduty-*"
+      Policies:
+        - PolicyName: PutGuardDutyFindingsOnCentralBus
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: events:PutEvents
+                Resource: !Sub "arn:${AWS::Partition}:events:${AWS::Region}:${AWS::AccountId}:event-bus/default"
+      Tags:
+        - Key: Application
+          Value: haishin-lamp
+
+  GuardDutyFindingRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: haishin-lamp-guardduty-medium-high-critical
+      Description: Notify medium-or-higher GuardDuty findings forwarded from every enabled region
+      State: ENABLED
+      # Preserve the numeric comparison operand when CloudFormation resolves the rule.
+      EventPattern: >-
+        {"source":["aws.guardduty"],"detail-type":["GuardDuty Finding"],"detail":{"severity":[{"numeric":[">=",4]}]}}
+      Targets:
+        - Arn: !Ref GuardDutyAlertTopic
+          Id: GuardDutySns
+          DeadLetterConfig: !If
+            - HasGuardDutyDeliveryQueue
+            - Arn: !Ref GuardDutyDeliveryQueueArn
+            - !Ref AWS::NoValue
+
+Outputs:
+  AuditLogBucketName:
+    Value: !Ref AuditLogBucket
+  TrailArn:
+    Value: !GetAtt AccountTrail.Arn
+  GuardDutyAlertTopicArn:
+    Value: !Ref GuardDutyAlertTopic
+  CentralEventBusArn:
+    Value: !Sub "arn:${AWS::Partition}:events:${AWS::Region}:${AWS::AccountId}:event-bus/default"
+  CrossRegionEventRoleArn:
+    Value: !GetAtt CrossRegionEventRole.Arn

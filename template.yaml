@@ -1,0 +1,2085 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: Haishin Lamp private-origin PWA, email-authenticated feedback, and optional cloud sync
+
+Parameters:
+  BudgetAlertEmail:
+    Type: String
+    Default: ""
+    Description: Optional email address for cost and security alerts
+  MonthlyBudgetUsd:
+    Type: Number
+    Default: 10
+    MinValue: 1
+  AuthDailyLimit:
+    Type: Number
+    Default: 80
+    MinValue: 1
+    MaxValue: 90
+    Description: Maximum authentication email starts in a fixed 24-hour window
+  NewUserDailyLimit:
+    Type: Number
+    Default: 30
+    MinValue: 1
+    Description: Maximum new email addresses in a fixed 24-hour window
+  AuthEmailDailyLimit:
+    Type: Number
+    Default: 90
+    MinValue: 1
+    MaxValue: 100
+    Description: Hard daily cap for outbound authentication emails on the Resend free plan
+  AuthEmailUsageWarningThreshold:
+    Type: Number
+    Default: 72
+    MinValue: 1
+    MaxValue: 100
+    Description: Authentication email count that raises the daily usage warning
+  StatusDailyLimit:
+    Type: Number
+    Default: 2000000
+    MinValue: 1000
+    MaxValue: 5000000
+    Description: Maximum deduplicated stream targets processed in a fixed 24-hour window
+  StatusRequestDailyLimit:
+    Type: Number
+    Default: 120000
+    MinValue: 1000
+    MaxValue: 500000
+    Description: Maximum stream status HTTP requests processed in a fixed 24-hour window
+  EnableCloudSync:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: Create the optional DynamoDB cloud sync resources
+  EnableReservedConcurrency:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: Reserve per-function concurrency only after the regional quota is at least 116 with cloud sync (111 without it)
+  EnableSessionUserIndex:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: Create the user-session GSI after the deletion-aware Auth code has been deployed
+  EnableCognitoAdminEventInvalidation:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: Apply successful Cognito administrator disable, enable, or delete events to application sessions
+  SyncFromEmail:
+    Type: String
+    Description: Resend-verified From address, for example noreply@notify.awai-apps.com
+  ResendApiKeySecretArn:
+    Type: String
+    AllowedPattern: '^arn:aws[a-zA-Z-]*:secretsmanager:[a-z0-9-]+:\d{12}:secret:.+$'
+    Description: Secrets Manager ARN containing a Resend API key as plain text or JSON with apiKey
+  ResendWebhookSecretArn:
+    Type: String
+    AllowedPattern: '^arn:aws[a-zA-Z-]*:secretsmanager:[a-z0-9-]+:\d{12}:secret:.+$'
+    Description: Secrets Manager ARN containing the Resend webhook signing secret
+  TurnstileSecretArn:
+    Type: String
+    AllowedPattern: '^arn:aws[a-zA-Z-]*:secretsmanager:[a-z0-9-]+:\d{12}:secret:.+$'
+    Description: Secrets Manager ARN containing the Cloudflare Turnstile secret key
+  UnconfirmedUserMaxAgeHours:
+    Type: Number
+    Default: 24
+    MinValue: 1
+    MaxValue: 168
+    Description: Delete Cognito users that remain unconfirmed beyond this age
+  EnableUnconfirmedUserCleanup:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: Keep false while rolling out coordinated authentication and cleanup; enable after both functions are verified
+  WebAclArn:
+    Type: String
+    Default: ""
+    Description: Optional CloudFront-scope WAF web ACL ARN created in us-east-1
+  EnableCloudFrontAccessLogs:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: Enable CloudFront access logs only on the Pro or higher flat-rate plan
+  CustomDomainName:
+    Type: String
+    Default: ""
+    AllowedPattern: '^$|^(?=.{1,253}$)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$'
+    Description: Optional custom hostname for the PWA, for example lamp.awai-apps.com
+  CustomDomainCertificateArn:
+    Type: String
+    Default: arn:aws:acm:us-east-1:000000000000:certificate/00000000-0000-0000-0000-000000000000
+    AllowedPattern: '^arn:aws[a-zA-Z-]*:acm:us-east-1:\d{12}:certificate/.+$'
+    Description: ACM certificate ARN in us-east-1 for the custom hostname
+  CustomDomainHostedZoneId:
+    Type: String
+    Default: ""
+    Description: Route 53 public hosted zone ID containing the custom hostname
+  StreamApiParameterPrefix:
+    Type: String
+    Default: "/haishin-lamp/stream-api"
+    AllowedPattern: '^/[A-Za-z0-9_./-]+$'
+    Description: SSM Parameter Store prefix containing streaming API credentials
+
+Rules:
+  CustomDomainRequirements:
+    RuleCondition: !Not [!Equals [!Ref CustomDomainName, ""]]
+    Assertions:
+      - Assert: !Not
+          - !Equals
+            - !Ref CustomDomainCertificateArn
+            - arn:aws:acm:us-east-1:000000000000:certificate/00000000-0000-0000-0000-000000000000
+        AssertDescription: CustomDomainCertificateArn is required when CustomDomainName is set
+      - Assert: !Not [!Equals [!Ref CustomDomainHostedZoneId, ""]]
+        AssertDescription: CustomDomainHostedZoneId is required when CustomDomainName is set
+
+Conditions:
+  HasBudgetAlertEmail: !Not [!Equals [!Ref BudgetAlertEmail, ""]]
+  CloudSyncEnabled: !Equals [!Ref EnableCloudSync, "true"]
+  ReservedConcurrencyEnabled: !Equals [!Ref EnableReservedConcurrency, "true"]
+  SessionUserIndexEnabled: !Equals [!Ref EnableSessionUserIndex, "true"]
+  UnconfirmedCleanupEnabled: !Equals [!Ref EnableUnconfirmedUserCleanup, "true"]
+  CognitoAdminInvalidationEnabled: !And
+    - !Equals [!Ref EnableCognitoAdminEventInvalidation, "true"]
+    - !Equals [!Ref EnableSessionUserIndex, "true"]
+  HasWebAcl: !Not [!Equals [!Ref WebAclArn, ""]]
+  CloudFrontAccessLogsEnabled: !Equals [!Ref EnableCloudFrontAccessLogs, "true"]
+  HasCustomDomain: !Not [!Equals [!Ref CustomDomainName, ""]]
+
+Globals:
+  Function:
+    Runtime: nodejs24.x
+    Architectures: [arm64]
+    MemorySize: 128
+    Timeout: 5
+
+Resources:
+  # ---- Delivery: CloudFront in front of the S3 site and the Lambda APIs, plus the custom domain ----------------------
+
+  SiteBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      VersioningConfiguration:
+        Status: Enabled
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireReplacedSiteFilesAfterThirtyDays
+            Status: Enabled
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 30
+
+  SiteBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref SiteBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowCloudFrontRead
+            Effect: Allow
+            Principal:
+              Service: cloudfront.amazonaws.com
+            Action: s3:GetObject
+            Resource: !Sub "${SiteBucket.Arn}/*"
+            Condition:
+              StringEquals:
+                AWS:SourceArn: !Sub "arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${SiteDistribution}"
+
+  SiteOriginAccessControl:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub "${AWS::StackName}-site-oac"
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  LambdaOriginAccessControl:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub "${AWS::StackName}-lambda-oac"
+        OriginAccessControlOriginType: lambda
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  PublicPageRedirectFunction:
+    Type: AWS::CloudFront::Function
+    Properties:
+      Name: !Sub "${AWS::StackName}-public-page-redirect"
+      AutoPublish: true
+      FunctionConfig:
+        Comment: Canonicalize public page aliases, legacy favicon and the default cloudfront.net host; preserve API routing
+        Runtime: cloudfront-js-2.0
+      # CanonicalOrigin comes from CustomDomainName; it is empty without a custom domain,
+      # which leaves the default cloudfront.net host unredirected.
+      FunctionCode: !Sub
+        - |
+          function handler(event) {
+            var request = event.request;
+            if (request.method !== 'GET' && request.method !== 'HEAD') return request;
+            var host = request.headers && request.headers.host ? request.headers.host.value : '';
+            var origin = /\.cloudfront\.net$/i.test(host) ? '${CanonicalOrigin}' : '';
+            var target = request.uri === '/index.html' ? '/' : (request.uri === '/guide/stream-check' || request.uri === '/guide/stream-check/index.html') ? '/guide/stream-check/' : request.uri === '/favicon.ico' ? '/icons/favicon-32-beta9.png' : null;
+            if (!target && !origin) return request;
+            target = origin + (target || request.uri);
+            var parts = [];
+            var query = request.querystring || {};
+            Object.keys(query).forEach(function (key) {
+              var values = query[key].multiValue || [query[key]];
+              values.forEach(function (entry) {
+                parts.push(key + '=' + entry.value);
+              });
+            });
+            return {
+              statusCode: 301,
+              statusDescription: 'Moved Permanently',
+              headers: { location: { value: target + (parts.length ? '?' + parts.join('&') : '') } }
+            };
+          }
+        - CanonicalOrigin: !If [HasCustomDomain, !Sub "https://${CustomDomainName}", ""]
+
+  SecurityHeadersFunction:
+    Type: AWS::CloudFront::Function
+    Properties:
+      Name: !Sub "${AWS::StackName}-security-headers"
+      AutoPublish: true
+      FunctionConfig:
+        Comment: Add strict browser security headers without a custom response headers policy
+        Runtime: cloudfront-js-2.0
+      FunctionCode: |
+        function handler(event) {
+          var response = event.response;
+          var headers = response.headers;
+          headers['content-security-policy'] = { value: "default-src 'self'; script-src 'self' https://challenges.cloudflare.com; style-src 'self'; img-src 'self' data: https://*.ggpht.com https://*.googleusercontent.com https://*.ytimg.com https://*.jtvnw.net https://*.kick.com https://*.kickcdn.com https://*.twimg.com https://*.twitcasting.tv; connect-src 'self' https://challenges.cloudflare.com; frame-src https://challenges.cloudflare.com; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; manifest-src 'self'; worker-src 'self'" };
+          headers['x-content-type-options'] = { value: 'nosniff' };
+          headers['x-frame-options'] = { value: 'DENY' };
+          headers['referrer-policy'] = { value: 'strict-origin-when-cross-origin' };
+          headers['strict-transport-security'] = { value: 'max-age=31536000; includeSubDomains' };
+          headers['permissions-policy'] = { value: 'camera=(), microphone=(), geolocation=(), payment=(), usb=()' };
+          return response;
+        }
+
+  SiteDistribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        HttpVersion: http2and3
+        DefaultRootObject: index.html
+        Logging: !If
+          - CloudFrontAccessLogsEnabled
+          - Bucket: !GetAtt CloudFrontAccessLogBucket.DomainName
+            IncludeCookies: false
+            Prefix: access/
+          - !Ref AWS::NoValue
+        Aliases: !If
+          - HasCustomDomain
+          - [!Ref CustomDomainName]
+          - !Ref AWS::NoValue
+        ViewerCertificate: !If
+          - HasCustomDomain
+          - AcmCertificateArn: !Ref CustomDomainCertificateArn
+            MinimumProtocolVersion: TLSv1.2_2021
+            SslSupportMethod: sni-only
+          - CloudFrontDefaultCertificate: true
+        WebACLId: !If [HasWebAcl, !Ref WebAclArn, !Ref AWS::NoValue]
+        Origins:
+          - Id: SiteBucketOrigin
+            DomainName: !GetAtt SiteBucket.RegionalDomainName
+            OriginAccessControlId: !GetAtt SiteOriginAccessControl.Id
+            S3OriginConfig: {}
+          - Id: AuthFunctionOrigin
+            DomainName: !Select [2, !Split ["/", !GetAtt AuthFunctionUrl.FunctionUrl]]
+            OriginAccessControlId: !GetAtt LambdaOriginAccessControl.Id
+            CustomOriginConfig:
+              OriginProtocolPolicy: https-only
+              OriginSSLProtocols: [TLSv1.2]
+          - Id: FeedbackFunctionOrigin
+            DomainName: !Select [2, !Split ["/", !GetAtt FeedbackFunctionUrl.FunctionUrl]]
+            OriginAccessControlId: !GetAtt LambdaOriginAccessControl.Id
+            CustomOriginConfig:
+              OriginProtocolPolicy: https-only
+              OriginSSLProtocols: [TLSv1.2]
+          - Id: StatusFunctionOrigin
+            DomainName: !Select [2, !Split ["/", !GetAtt StatusFunctionUrl.FunctionUrl]]
+            OriginAccessControlId: !GetAtt LambdaOriginAccessControl.Id
+            CustomOriginConfig:
+              OriginProtocolPolicy: https-only
+              OriginSSLProtocols: [TLSv1.2]
+          - !If
+            - CloudSyncEnabled
+            - Id: SyncFunctionOrigin
+              DomainName: !Select [2, !Split ["/", !GetAtt SyncFunctionUrl.FunctionUrl]]
+              OriginAccessControlId: !GetAtt LambdaOriginAccessControl.Id
+              CustomOriginConfig:
+                OriginProtocolPolicy: https-only
+                OriginSSLProtocols: [TLSv1.2]
+            - !Ref AWS::NoValue
+        DefaultCacheBehavior:
+          TargetOriginId: SiteBucketOrigin
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods: [GET, HEAD, OPTIONS]
+          CachedMethods: [GET, HEAD, OPTIONS]
+          Compress: true
+          CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6
+          FunctionAssociations:
+            - EventType: viewer-request
+              FunctionARN: !GetAtt PublicPageRedirectFunction.FunctionMetadata.FunctionARN
+            - EventType: viewer-response
+              FunctionARN: !GetAtt SecurityHeadersFunction.FunctionMetadata.FunctionARN
+        CacheBehaviors:
+          - PathPattern: auth/*
+            TargetOriginId: AuthFunctionOrigin
+            ViewerProtocolPolicy: https-only
+            AllowedMethods: [GET, HEAD, OPTIONS, PUT, PATCH, POST, DELETE]
+            CachedMethods: [GET, HEAD, OPTIONS]
+            Compress: true
+            CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad
+            OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac
+            FunctionAssociations:
+              - EventType: viewer-response
+                FunctionARN: !GetAtt SecurityHeadersFunction.FunctionMetadata.FunctionARN
+          - PathPattern: feedback
+            TargetOriginId: FeedbackFunctionOrigin
+            ViewerProtocolPolicy: https-only
+            AllowedMethods: [GET, HEAD, OPTIONS, PUT, PATCH, POST, DELETE]
+            CachedMethods: [GET, HEAD, OPTIONS]
+            Compress: true
+            CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad
+            OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac
+            FunctionAssociations:
+              - EventType: viewer-response
+                FunctionARN: !GetAtt SecurityHeadersFunction.FunctionMetadata.FunctionARN
+          - PathPattern: status
+            TargetOriginId: StatusFunctionOrigin
+            ViewerProtocolPolicy: https-only
+            AllowedMethods: [GET, HEAD, OPTIONS, PUT, PATCH, POST, DELETE]
+            CachedMethods: [GET, HEAD, OPTIONS]
+            Compress: true
+            CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad
+            OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac
+            FunctionAssociations:
+              - EventType: viewer-response
+                FunctionARN: !GetAtt SecurityHeadersFunction.FunctionMetadata.FunctionARN
+          - !If
+            - CloudSyncEnabled
+            - PathPattern: sync
+              TargetOriginId: SyncFunctionOrigin
+              ViewerProtocolPolicy: https-only
+              AllowedMethods: [GET, HEAD, OPTIONS, PUT, PATCH, POST, DELETE]
+              CachedMethods: [GET, HEAD, OPTIONS]
+              Compress: true
+              CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad
+              OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac
+              FunctionAssociations:
+                - EventType: viewer-response
+                  FunctionARN: !GetAtt SecurityHeadersFunction.FunctionMetadata.FunctionARN
+            - !Ref AWS::NoValue
+
+  CustomDomainAliasRecord:
+    Type: AWS::Route53::RecordSet
+    Condition: HasCustomDomain
+    Properties:
+      HostedZoneId: !Ref CustomDomainHostedZoneId
+      Name: !Ref CustomDomainName
+      Type: A
+      AliasTarget:
+        DNSName: !GetAtt SiteDistribution.DomainName
+        EvaluateTargetHealth: false
+        HostedZoneId: Z2FDTNDATAQYW2
+
+  CloudFrontAccessLogBucket:
+    Type: AWS::S3::Bucket
+    Condition: CloudFrontAccessLogsEnabled
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      LifecycleConfiguration:
+        Rules:
+          - Id: DeleteAccessLogsAfterThirtyDays
+            Status: Enabled
+            ExpirationInDays: 30
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerPreferred
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  CloudFrontAccessLogBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Condition: CloudFrontAccessLogsEnabled
+    Properties:
+      Bucket: !Ref CloudFrontAccessLogBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: s3:*
+            Resource:
+              - !GetAtt CloudFrontAccessLogBucket.Arn
+              - !Sub "${CloudFrontAccessLogBucket.Arn}/*"
+            Condition:
+              Bool:
+                aws:SecureTransport: false
+
+  # ---- Data: DynamoDB tables (temporary ones are deleted with the stack, user data is retained) ----------------------
+
+  SecurityTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: securityKey
+          AttributeType: S
+        - !If
+          - SessionUserIndexEnabled
+          - AttributeName: userId
+            AttributeType: S
+          - !Ref AWS::NoValue
+      KeySchema:
+        - AttributeName: securityKey
+          KeyType: HASH
+      GlobalSecondaryIndexes: !If
+        - SessionUserIndexEnabled
+        - - IndexName: UserSessionsByUserId
+            KeySchema:
+              - AttributeName: userId
+                KeyType: HASH
+              - AttributeName: securityKey
+                KeyType: RANGE
+            Projection:
+              ProjectionType: KEYS_ONLY
+        - !Ref AWS::NoValue
+      SSESpecification:
+        SSEEnabled: true
+      TimeToLiveSpecification:
+        AttributeName: expiresAt
+        Enabled: true
+      Tags:
+        - Key: Application
+          Value: haishin-lamp
+        - Key: DataClass
+          Value: ephemeral-security
+
+  StatusTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: targetKey
+          AttributeType: S
+      KeySchema:
+        - AttributeName: targetKey
+          KeyType: HASH
+      SSESpecification:
+        SSEEnabled: true
+      TimeToLiveSpecification:
+        AttributeName: expiresAt
+        Enabled: true
+      Tags:
+        - Key: Application
+          Value: haishin-lamp
+        - Key: DataClass
+          Value: public-status-cache
+
+  SyncTable:
+    Type: AWS::DynamoDB::Table
+    Condition: CloudSyncEnabled
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: userId
+          AttributeType: S
+        - AttributeName: recordKey
+          AttributeType: S
+      KeySchema:
+        - AttributeName: userId
+          KeyType: HASH
+        - AttributeName: recordKey
+          KeyType: RANGE
+      SSESpecification:
+        SSEEnabled: true
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+        RecoveryPeriodInDays: 35
+      Tags:
+        - Key: Application
+          Value: haishin-lamp
+
+  FeedbackTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: feedbackId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: feedbackId
+          KeyType: HASH
+      SSESpecification:
+        SSEEnabled: true
+      TimeToLiveSpecification:
+        AttributeName: expiresAt
+        Enabled: true
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+        RecoveryPeriodInDays: 35
+      Tags:
+        - Key: Application
+          Value: haishin-lamp
+
+  # ---- Stream status API (/status) -----------------------------------------------------------------------------------
+
+  StatusFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-status"
+      CodeUri: backend/
+      Handler: status/index.handler
+      Timeout: 12
+      MemorySize: 256
+      ReservedConcurrentExecutions: !If [ReservedConcurrencyEnabled, 2, !Ref AWS::NoValue]
+      Environment:
+        Variables:
+          STATUS_TABLE_NAME: !Ref StatusTable
+          SECURITY_TABLE_NAME: !Ref SecurityTable
+          STREAM_API_PARAMETER_PREFIX: !Ref StreamApiParameterPrefix
+          STATUS_DAILY_LIMIT: !Ref StatusDailyLimit
+          STATUS_REQUEST_DAILY_LIMIT: !Ref StatusRequestDailyLimit
+          ALLOWED_ORIGIN: !If [HasCustomDomain, !Sub "https://${CustomDomainName}", ""]
+      Policies:
+        - Statement:
+            - Sid: ReadAndRefreshPublicStatusCache
+              Effect: Allow
+              Action:
+                - dynamodb:BatchGetItem
+                - dynamodb:PutItem
+                - dynamodb:UpdateItem
+              Resource: !GetAtt StatusTable.Arn
+            - Sid: UpdatePublicStatusRateLimits
+              Effect: Allow
+              Action: dynamodb:UpdateItem
+              Resource: !GetAtt SecurityTable.Arn
+            - Effect: Allow
+              Action: ssm:GetParameters
+              Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${StreamApiParameterPrefix}/*"
+
+  StatusFunctionUrl:
+    Type: AWS::Lambda::Url
+    Properties:
+      AuthType: AWS_IAM
+      InvokeMode: BUFFERED
+      TargetFunctionArn: !GetAtt StatusFunction.Arn
+
+  StatusFunctionUrlPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunctionUrl
+      FunctionName: !Ref StatusFunction
+      FunctionUrlAuthType: AWS_IAM
+      Principal: cloudfront.amazonaws.com
+      SourceAccount: !Ref AWS::AccountId
+      SourceArn: !Sub "arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${SiteDistribution}"
+
+  StatusFunctionInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref StatusFunction
+      InvokedViaFunctionUrl: true
+      Principal: cloudfront.amazonaws.com
+      SourceAccount: !Ref AWS::AccountId
+      SourceArn: !Sub "arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${SiteDistribution}"
+
+  StatusLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-status"
+      RetentionInDays: 14
+
+  StatusInvocationAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Notify if stream status traffic spikes abnormally; application rate limits remain active
+      Namespace: AWS/Lambda
+      MetricName: Invocations
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref StatusFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 4000
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref OperationalAlertTopic]
+
+  StatusHttp5xxAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Notify when the stream status Function URL returns an HTTP 5xx response, including handled application errors
+      Namespace: AWS/Lambda
+      MetricName: Url5xxCount
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref StatusFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref OperationalAlertTopic]
+
+  StatusErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Notify if the stream status Lambda returns unhandled errors
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref StatusFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref OperationalAlertTopic]
+
+  StatusThrottleAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Notify if stream status Lambda invocations are throttled
+      Namespace: AWS/Lambda
+      MetricName: Throttles
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref StatusFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref OperationalAlertTopic]
+
+  StatusProviderFailureMetricFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref StatusLogGroup
+      FilterPattern: '"provider status partial failure"'
+      MetricTransformations:
+        - MetricNamespace: HaishinLamp
+          MetricName: ProviderPartialFailures
+          MetricValue: "1"
+
+  StatusProviderFailureAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Notify when external streaming providers repeatedly fail
+      Namespace: HaishinLamp
+      MetricName: ProviderPartialFailures
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 5
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref OperationalAlertTopic]
+
+  YouTubeSearchBudgetMetricFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref StatusLogGroup
+      FilterPattern: '"youtube live search budget exhausted"'
+      MetricTransformations:
+        - MetricNamespace: HaishinLamp
+          MetricName: YouTubeSearchBudgetExhausted
+          MetricValue: "1"
+
+  YouTubeSearchBudgetAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Notify when the protected YouTube live search budget is exhausted
+      Namespace: HaishinLamp
+      MetricName: YouTubeSearchBudgetExhausted
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref OperationalAlertTopic]
+
+  # ---- Sign-in: Cognito user pool and one-time codes sent by email through Resend ------------------------------------
+
+  AuthEmailKmsKey:
+    Type: AWS::KMS::Key
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Description: Encrypt Cognito authentication codes delivered to the custom email sender
+      EnableKeyRotation: true
+      KeyPolicy:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: EnableIamPermissions
+            Effect: Allow
+            Principal:
+              AWS: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:root"
+            Action: "kms:*"
+            Resource: "*"
+
+  AuthEmailKmsAlias:
+    Type: AWS::KMS::Alias
+    Properties:
+      AliasName: !Sub "alias/${AWS::StackName}-cognito-email"
+      TargetKeyId: !Ref AuthEmailKmsKey
+
+  SyncUserPool:
+    Type: AWS::Cognito::UserPool
+    DependsOn: ResendEmailSenderInvokePermission
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      UserPoolName: !Sub "${AWS::StackName}-users"
+      UserPoolTier: ESSENTIALS
+      DeletionProtection: ACTIVE
+      UsernameAttributes: [email]
+      AutoVerifiedAttributes: [email]
+      UsernameConfiguration:
+        CaseSensitive: false
+      MfaConfiguration: "OFF"
+      Policies:
+        SignInPolicy:
+          AllowedFirstAuthFactors: [PASSWORD, EMAIL_OTP]
+      LambdaConfig:
+        KMSKeyID: !GetAtt AuthEmailKmsKey.Arn
+        CustomEmailSender:
+          LambdaArn: !GetAtt ResendEmailSenderFunction.Arn
+          LambdaVersion: V1_0
+      UserAttributeUpdateSettings:
+        AttributesRequireVerificationBeforeUpdate: [email]
+
+  SyncUserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      ClientName: !Sub "${AWS::StackName}-server"
+      UserPoolId: !Ref SyncUserPool
+      GenerateSecret: true
+      PreventUserExistenceErrors: ENABLED
+      EnableTokenRevocation: true
+      ExplicitAuthFlows:
+        - ALLOW_USER_AUTH
+      AccessTokenValidity: 1
+      IdTokenValidity: 1
+      RefreshTokenValidity: 30
+      TokenValidityUnits:
+        AccessToken: hours
+        IdToken: hours
+        RefreshToken: days
+
+  ResendEmailSenderFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-resend-email-sender"
+      CodeUri: backend/
+      Handler: email/resend-sender.handler
+      Timeout: 10
+      ReservedConcurrentExecutions: !If [ReservedConcurrencyEnabled, 2, !Ref AWS::NoValue]
+      Environment:
+        Variables:
+          SECURITY_TABLE_NAME: !Ref SecurityTable
+          AUTH_EMAIL_DAILY_LIMIT: !Ref AuthEmailDailyLimit
+          RESEND_API_KEY_SECRET_ARN: !Ref ResendApiKeySecretArn
+          RESEND_FROM_EMAIL: !Sub "配信ランプ <${SyncFromEmail}>"
+          AUTH_EMAIL_PROVIDER: resend
+          AUTH_EMAIL_KMS_KEY_ARN: !GetAtt AuthEmailKmsKey.Arn
+      Policies:
+        - Statement:
+            - Sid: UpdateAuthenticationEmailRateLimits
+              Effect: Allow
+              Action: dynamodb:UpdateItem
+              Resource: !GetAtt SecurityTable.Arn
+            - Effect: Allow
+              Action: kms:Decrypt
+              Resource: !GetAtt AuthEmailKmsKey.Arn
+            - Effect: Allow
+              Action: secretsmanager:GetSecretValue
+              Resource: !Ref ResendApiKeySecretArn
+
+  ResendEmailSenderInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref ResendEmailSenderFunction
+      Principal: cognito-idp.amazonaws.com
+      SourceAccount: !Ref AWS::AccountId
+
+  ResendEmailSenderLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-resend-email-sender"
+      RetentionInDays: 14
+
+  AuthEmailDailyUsageWarningAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: !Sub "Authentication email attempts reached 80 percent of the ${AuthEmailDailyLimit} daily limit"
+      Namespace: AWS/Lambda
+      MetricName: Invocations
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref ResendEmailSenderFunction
+      Statistic: Sum
+      Period: 86400
+      EvaluationPeriods: 1
+      Threshold: !Ref AuthEmailUsageWarningThreshold
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref OperationalAlertTopic]
+
+  AuthEmailSenderErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Notify when Cognito authentication email delivery through Resend fails
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref ResendEmailSenderFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref OperationalAlertTopic]
+
+  # ---- Sign-in API (/auth/*) -----------------------------------------------------------------------------------------
+
+  AuthFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-auth"
+      CodeUri: backend/
+      Handler: auth/index.handler
+      Timeout: 15
+      ReservedConcurrentExecutions: !If [ReservedConcurrencyEnabled, 2, !Ref AWS::NoValue]
+      Environment:
+        Variables:
+          SECURITY_TABLE_NAME: !Ref SecurityTable
+          SESSION_USER_INDEX_NAME: UserSessionsByUserId
+          SYNC_TABLE_NAME: !If [CloudSyncEnabled, !Ref SyncTable, ""]
+          USER_POOL_ID: !Ref SyncUserPool
+          USER_POOL_CLIENT_ID: !Ref SyncUserPoolClient
+          AUTH_DAILY_LIMIT: !Ref AuthDailyLimit
+          NEW_USER_DAILY_LIMIT: !Ref NewUserDailyLimit
+          TURNSTILE_SECRET_ARN: !Ref TurnstileSecretArn
+          TURNSTILE_EXPECTED_HOSTNAME: !Ref CustomDomainName
+          ALLOWED_ORIGIN: !If [HasCustomDomain, !Sub "https://${CustomDomainName}", ""]
+      Policies:
+        - !If
+          - CloudSyncEnabled
+          - Statement:
+              - Sid: DeleteOwnedSyncStateDuringAccountDeletion
+                Effect: Allow
+                Action: dynamodb:DeleteItem
+                Resource: !GetAtt SyncTable.Arn
+          - !Ref AWS::NoValue
+        - Statement:
+            - Sid: ManageAuthenticationSessionsAndRateLimits
+              Effect: Allow
+              Action:
+                - dynamodb:DeleteItem
+                - dynamodb:DescribeTable
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+                - dynamodb:UpdateItem
+                - dynamodb:BatchWriteItem
+              Resource: !GetAtt SecurityTable.Arn
+            - Sid: QueryOwnedAuthenticationSessions
+              Effect: Allow
+              Action: dynamodb:Query
+              Resource: !Sub "${SecurityTable.Arn}/index/UserSessionsByUserId"
+            - Sid: ReadTurnstileSecret
+              Effect: Allow
+              Action: secretsmanager:GetSecretValue
+              Resource: !Ref TurnstileSecretArn
+            - Effect: Allow
+              Action:
+                - cognito-idp:AdminDeleteUser
+                - cognito-idp:AdminGetUser
+                - cognito-idp:DescribeUserPoolClient
+              Resource: !GetAtt SyncUserPool.Arn
+            # Cognito documents SignUp, ConfirmSignUp, ResendConfirmationCode and InitiateAuth as
+            # unauthenticated operations, and RespondToAuthChallenge as authorized by the session
+            # token, so this statement probably grants nothing. Whether IAM is evaluated when the
+            # SDK signs these calls with the function role is not documented; keep it until a test
+            # deployment confirms sign-in works without it.
+            - Effect: Allow
+              Action:
+                - cognito-idp:SignUp
+                - cognito-idp:ConfirmSignUp
+                - cognito-idp:ResendConfirmationCode
+                - cognito-idp:InitiateAuth
+                - cognito-idp:RespondToAuthChallenge
+              Resource: "*"
+
+  AuthFunctionUrl:
+    Type: AWS::Lambda::Url
+    Properties:
+      AuthType: AWS_IAM
+      InvokeMode: BUFFERED
+      TargetFunctionArn: !GetAtt AuthFunction.Arn
+
+  AuthFunctionUrlPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunctionUrl
+      FunctionName: !Ref AuthFunction
+      FunctionUrlAuthType: AWS_IAM
+      Principal: cloudfront.amazonaws.com
+      SourceAccount: !Ref AWS::AccountId
+      SourceArn: !Sub "arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${SiteDistribution}"
+
+  AuthFunctionInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref AuthFunction
+      InvokedViaFunctionUrl: true
+      Principal: cloudfront.amazonaws.com
+      SourceAccount: !Ref AWS::AccountId
+      SourceArn: !Sub "arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${SiteDistribution}"
+
+  AuthLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-auth"
+      RetentionInDays: 14
+
+  AuthInvocationAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Notify if authentication traffic spikes; application rate limits remain active
+      Namespace: AWS/Lambda
+      MetricName: Invocations
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref AuthFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1000
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref OperationalAlertTopic]
+
+  AuthHttp5xxAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Notify when the authentication Function URL returns an HTTP 5xx response, including handled application errors
+      Namespace: AWS/Lambda
+      MetricName: Url5xxCount
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref AuthFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref OperationalAlertTopic]
+
+  AuthLifecycleGuardRetainedMetric:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref AuthLogGroup
+      FilterPattern: '{ $.event = "AUTH_LIFECYCLE_GUARD_RETAINED" }'
+      MetricTransformations:
+        - MetricNamespace: HaishinLamp
+          MetricName: AuthLifecycleGuardRetained
+          MetricValue: "1"
+
+  # ---- Email delivery reports from Resend (signed webhook, the only Function URL without IAM) ------------------------
+
+  ResendWebhookFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-resend-webhook"
+      CodeUri: backend/
+      Handler: email/resend-webhook.handler
+      Timeout: 8
+      ReservedConcurrentExecutions: !If [ReservedConcurrencyEnabled, 1, !Ref AWS::NoValue]
+      Environment:
+        Variables:
+          SECURITY_TABLE_NAME: !Ref SecurityTable
+          RESEND_WEBHOOK_SECRET_ARN: !Ref ResendWebhookSecretArn
+      Policies:
+        - Statement:
+            - Sid: StoreVerifiedResendDeliveryEvents
+              Effect: Allow
+              Action: dynamodb:PutItem
+              Resource: !GetAtt SecurityTable.Arn
+            - Sid: ReadResendWebhookSigningSecret
+              Effect: Allow
+              Action: secretsmanager:GetSecretValue
+              Resource: !Ref ResendWebhookSecretArn
+
+  ResendWebhookFunctionUrl:
+    Type: AWS::Lambda::Url
+    Properties:
+      AuthType: NONE
+      InvokeMode: BUFFERED
+      TargetFunctionArn: !GetAtt ResendWebhookFunction.Arn
+
+  ResendWebhookFunctionUrlPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunctionUrl
+      FunctionName: !Ref ResendWebhookFunction
+      FunctionUrlAuthType: NONE
+      Principal: "*"
+
+  ResendWebhookFunctionInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref ResendWebhookFunction
+      InvokedViaFunctionUrl: true
+      Principal: "*"
+
+  ResendWebhookLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-resend-webhook"
+      RetentionInDays: 14
+
+  ResendDeliveryRiskMetricFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref ResendWebhookLogGroup
+      FilterPattern: '"RESEND_DELIVERY_RISK"'
+      MetricTransformations:
+        - MetricNamespace: HaishinLamp/Email
+          MetricName: ResendDeliveryRisk
+          MetricValue: "1"
+
+  ResendDeliveryRiskAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Notify when Resend reports a bounce, complaint, failure, or suppression
+      Namespace: HaishinLamp/Email
+      MetricName: ResendDeliveryRisk
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref OperationalAlertTopic]
+
+  ResendWebhookErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Notify when signed Resend webhook processing fails
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref ResendWebhookFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref OperationalAlertTopic]
+
+  ResendWebhookInvocationAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Notify if the public signed Resend webhook receives abnormal traffic
+      Namespace: AWS/Lambda
+      MetricName: Invocations
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref ResendWebhookFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 100
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref OperationalAlertTopic]
+
+  # ---- Account housekeeping: remove unconfirmed users daily ----------------------------------------------------------
+
+  UnconfirmedUserCleanupFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-unconfirmed-user-cleanup"
+      CodeUri: backend/
+      Handler: auth/cleanup.handler
+      Timeout: 30
+      ReservedConcurrentExecutions: !If
+        - UnconfirmedCleanupEnabled
+        - !If [ReservedConcurrencyEnabled, 1, !Ref AWS::NoValue]
+        - 0
+      Environment:
+        Variables:
+          USER_POOL_ID: !Ref SyncUserPool
+          SECURITY_TABLE_NAME: !Ref SecurityTable
+          UNCONFIRMED_USER_MAX_AGE_HOURS: !Ref UnconfirmedUserMaxAgeHours
+      Policies:
+        - Statement:
+            - Sid: CoordinateConfirmationAndUnconfirmedCleanup
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+                - dynamodb:DeleteItem
+              Resource: !GetAtt SecurityTable.Arn
+              Condition:
+                ForAllValues:StringLike:
+                  dynamodb:LeadingKeys: ["user-lifecycle#*"]
+            - Sid: RemoveOnlyExpiredUnconfirmedUsers
+              Effect: Allow
+              Action:
+                - cognito-idp:AdminDeleteUser
+                - cognito-idp:AdminGetUser
+                - cognito-idp:ListUsers
+              Resource: !GetAtt SyncUserPool.Arn
+      Events:
+        DailyCleanup:
+          Type: Schedule
+          Properties:
+            Schedule: rate(1 day)
+            State: !If [UnconfirmedCleanupEnabled, "ENABLED", "DISABLED"]
+
+  UnconfirmedUserCleanupLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-unconfirmed-user-cleanup"
+      RetentionInDays: 14
+
+  CleanupLifecycleGuardRetainedMetric:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref UnconfirmedUserCleanupLogGroup
+      FilterPattern: '{ $.event = "AUTH_LIFECYCLE_GUARD_RETAINED" }'
+      MetricTransformations:
+        - MetricNamespace: HaishinLamp
+          MetricName: AuthLifecycleGuardRetained
+          MetricValue: "1"
+
+  AuthLifecycleGuardRetainedAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Inspect uncertain authentication or cleanup guards; never remove them solely because of elapsed time
+      Namespace: HaishinLamp
+      MetricName: AuthLifecycleGuardRetained
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref OperationalAlertTopic]
+
+  UnconfirmedUserCleanupErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Notify when safe unconfirmed-user cleanup fails, including retained deletion guards
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref UnconfirmedUserCleanupFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref OperationalAlertTopic]
+
+  # ---- Account housekeeping: apply administrator disable/enable/delete to sessions -----------------------------------
+
+  CognitoAdminAccountStateFailureQueue:
+    Type: AWS::SQS::Queue
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      QueueName: !Sub "${AWS::StackName}-cognito-admin-account-state-failures"
+      SqsManagedSseEnabled: true
+      MessageRetentionPeriod: 1209600
+      VisibilityTimeout: 120
+
+  CognitoAdminAccountStateFailureQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues: [!Ref CognitoAdminAccountStateFailureQueue]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowOnlyThisEventBridgeRule
+            Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action: sqs:SendMessage
+            Resource: !GetAtt CognitoAdminAccountStateFailureQueue.Arn
+            Condition:
+              StringEquals:
+                AWS:SourceAccount: !Ref AWS::AccountId
+              ArnEquals:
+                AWS:SourceArn: !Sub "arn:${AWS::Partition}:events:${AWS::Region}:${AWS::AccountId}:rule/${AWS::StackName}-cognito-admin-account-state"
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: sqs:*
+            Resource: !GetAtt CognitoAdminAccountStateFailureQueue.Arn
+            Condition:
+              Bool:
+                aws:SecureTransport: "false"
+
+  CognitoAdminAccountStateFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-cognito-admin-account-state"
+      CodeUri: backend/
+      Handler: auth/cognito-account-events.handler
+      Timeout: 45
+      ReservedConcurrentExecutions: !If [ReservedConcurrencyEnabled, 1, !Ref AWS::NoValue]
+      Environment:
+        Variables:
+          SECURITY_TABLE_NAME: !Ref SecurityTable
+          SESSION_USER_INDEX_NAME: UserSessionsByUserId
+          SYNC_TABLE_NAME: !If [CloudSyncEnabled, !Ref SyncTable, ""]
+          USER_POOL_ID: !Ref SyncUserPool
+      Policies:
+        - !If
+          - CloudSyncEnabled
+          - Statement:
+              - Sid: DeleteSyncStateAfterAdministratorDeletion
+                Effect: Allow
+                Action: dynamodb:DeleteItem
+                Resource: !GetAtt SyncTable.Arn
+          - !Ref AWS::NoValue
+        - Statement:
+            - Sid: InvalidateAndRemoveAuthenticationSessions
+              Effect: Allow
+              Action:
+                - dynamodb:DeleteItem
+                - dynamodb:DescribeTable
+                - dynamodb:GetItem
+                - dynamodb:UpdateItem
+              Resource: !GetAtt SecurityTable.Arn
+            - Sid: QueryAuthenticationSessionsByUser
+              Effect: Allow
+              Action: dynamodb:Query
+              Resource: !Sub "${SecurityTable.Arn}/index/UserSessionsByUserId"
+            - Sid: ResolveExistingCognitoUserAlias
+              Effect: Allow
+              Action: cognito-idp:AdminGetUser
+              Resource: !GetAtt SyncUserPool.Arn
+            - Sid: SendFailedAsynchronousInvocation
+              Effect: Allow
+              Action: sqs:SendMessage
+              Resource: !GetAtt CognitoAdminAccountStateFailureQueue.Arn
+
+  CognitoAdminAccountStateLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-cognito-admin-account-state"
+      RetentionInDays: 14
+
+  CognitoAdminAccountStateInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref CognitoAdminAccountStateFunction
+      Principal: events.amazonaws.com
+      SourceArn: !Sub "arn:${AWS::Partition}:events:${AWS::Region}:${AWS::AccountId}:rule/${AWS::StackName}-cognito-admin-account-state"
+
+  CognitoAdminAccountStateRule:
+    Type: AWS::Events::Rule
+    DependsOn:
+      - CognitoAdminAccountStateFailureQueuePolicy
+      - CognitoAdminAccountStateInvokePermission
+    Properties:
+      Name: !Sub "${AWS::StackName}-cognito-admin-account-state"
+      Description: Apply successful Cognito administrator disable, enable, or delete operations to Haishin Lamp sessions
+      State: !If [CognitoAdminInvalidationEnabled, ENABLED, DISABLED]
+      # JSON string preserves the boolean exists matcher through CloudFormation.
+      EventPattern: !Sub >-
+        {"source":["aws.cognito-idp"],"detail-type":["AWS API Call via CloudTrail"],"detail":{"eventSource":["cognito-idp.amazonaws.com"],"eventName":["AdminDisableUser","AdminEnableUser","AdminDeleteUser"],"requestParameters":{"userPoolId":["${SyncUserPool}"]},"errorCode":[{"exists":false}]}}
+      Targets:
+        - Id: CognitoAdminAccountStateFunction
+          Arn: !GetAtt CognitoAdminAccountStateFunction.Arn
+          DeadLetterConfig:
+            Arn: !GetAtt CognitoAdminAccountStateFailureQueue.Arn
+          RetryPolicy:
+            MaximumEventAgeInSeconds: 86400
+            MaximumRetryAttempts: 185
+
+  CognitoAdminAccountStateEventInvokeConfig:
+    Type: AWS::Lambda::EventInvokeConfig
+    Properties:
+      FunctionName: !Ref CognitoAdminAccountStateFunction
+      Qualifier: $LATEST
+      MaximumEventAgeInSeconds: 21600
+      MaximumRetryAttempts: 2
+      DestinationConfig:
+        OnFailure:
+          Destination: !GetAtt CognitoAdminAccountStateFailureQueue.Arn
+
+  CognitoAdminAccountStateErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Notify when Cognito administrator account-state processing fails
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref CognitoAdminAccountStateFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref OperationalAlertTopic]
+
+  CognitoAdminAccountStateThrottleAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Notify when Cognito administrator account-state processing is throttled
+      Namespace: AWS/Lambda
+      MetricName: Throttles
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref CognitoAdminAccountStateFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref OperationalAlertTopic]
+
+  CognitoAdminAccountStateRuleFailureAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Notify when EventBridge cannot deliver a Cognito administrator account-state event
+      Namespace: AWS/Events
+      MetricName: FailedInvocations
+      Dimensions:
+        - Name: RuleName
+          Value: !Ref CognitoAdminAccountStateRule
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref OperationalAlertTopic]
+
+  CognitoAdminAccountStateRuleDlqDeliveryFailureAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Notify when EventBridge cannot send a failed Cognito administrator event to its DLQ
+      Namespace: AWS/Events
+      MetricName: InvocationsFailedToBeSentToDlq
+      Dimensions:
+        - Name: RuleName
+          Value: !Ref CognitoAdminAccountStateRule
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref OperationalAlertTopic]
+
+  CognitoAdminAccountStateDestinationDeliveryFailureAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Notify when Lambda cannot send a failed Cognito administrator invocation to its destination
+      Namespace: AWS/Lambda
+      MetricName: DestinationDeliveryFailures
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref CognitoAdminAccountStateFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref OperationalAlertTopic]
+
+  CognitoAdminAccountStateFailureQueueAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Notify when a Cognito administrator account-state event requires manual investigation
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt CognitoAdminAccountStateFailureQueue.QueueName
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref OperationalAlertTopic]
+
+  # ---- Cloud sync API (/sync, only when EnableCloudSync is true) -----------------------------------------------------
+
+  SyncFunction:
+    Type: AWS::Serverless::Function
+    Condition: CloudSyncEnabled
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-sync"
+      CodeUri: backend/
+      Handler: sync/index.handler
+      Timeout: 8
+      ReservedConcurrentExecutions: !If [ReservedConcurrencyEnabled, 5, !Ref AWS::NoValue]
+      Environment:
+        Variables:
+          SYNC_TABLE_NAME: !Ref SyncTable
+          SECURITY_TABLE_NAME: !Ref SecurityTable
+          ALLOWED_ORIGIN: !If [HasCustomDomain, !Sub "https://${CustomDomainName}", ""]
+      Policies:
+        - Statement:
+            - Sid: ManageOwnedSyncState
+              Effect: Allow
+              Action:
+                - dynamodb:DeleteItem
+                - dynamodb:GetItem
+              Resource: !GetAtt SyncTable.Arn
+            - Sid: PutOwnedSyncStateTransactionally
+              Effect: Allow
+              Action: dynamodb:PutItem
+              Resource: !GetAtt SyncTable.Arn
+              Condition:
+                ForAnyValue:StringEquals:
+                  dynamodb:EnclosingOperation:
+                    - TransactWriteItems
+            - Sid: ReadSessionsAndUpdateSyncRateLimits
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:UpdateItem
+              Resource: !GetAtt SecurityTable.Arn
+            - Sid: CheckActiveAccountTransactionally
+              Effect: Allow
+              Action: dynamodb:ConditionCheckItem
+              Resource: !GetAtt SecurityTable.Arn
+              Condition:
+                ForAnyValue:StringEquals:
+                  dynamodb:EnclosingOperation:
+                    - TransactWriteItems
+
+  SyncFunctionUrl:
+    Type: AWS::Lambda::Url
+    Condition: CloudSyncEnabled
+    Properties:
+      AuthType: AWS_IAM
+      InvokeMode: BUFFERED
+      TargetFunctionArn: !GetAtt SyncFunction.Arn
+
+  SyncFunctionUrlPermission:
+    Type: AWS::Lambda::Permission
+    Condition: CloudSyncEnabled
+    Properties:
+      Action: lambda:InvokeFunctionUrl
+      FunctionName: !Ref SyncFunction
+      FunctionUrlAuthType: AWS_IAM
+      Principal: cloudfront.amazonaws.com
+      SourceAccount: !Ref AWS::AccountId
+      SourceArn: !Sub "arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${SiteDistribution}"
+
+  SyncFunctionInvokePermission:
+    Type: AWS::Lambda::Permission
+    Condition: CloudSyncEnabled
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref SyncFunction
+      InvokedViaFunctionUrl: true
+      Principal: cloudfront.amazonaws.com
+      SourceAccount: !Ref AWS::AccountId
+      SourceArn: !Sub "arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${SiteDistribution}"
+
+  SyncLogGroup:
+    Type: AWS::Logs::LogGroup
+    Condition: CloudSyncEnabled
+    DeletionPolicy: Delete
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-sync"
+      RetentionInDays: 14
+
+  SyncInvocationAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: CloudSyncEnabled
+    Properties:
+      AlarmDescription: Notify if sync traffic spikes abnormally; application rate limits remain active
+      Namespace: AWS/Lambda
+      MetricName: Invocations
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref SyncFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 2000
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref OperationalAlertTopic]
+
+  SyncHttp5xxAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: CloudSyncEnabled
+    Properties:
+      AlarmDescription: Notify when the sync Function URL returns an HTTP 5xx response, including handled application errors
+      Namespace: AWS/Lambda
+      MetricName: Url5xxCount
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref SyncFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref OperationalAlertTopic]
+
+  # ---- Feedback API (/feedback) --------------------------------------------------------------------------------------
+
+  FeedbackFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-feedback"
+      CodeUri: backend/
+      Handler: feedback/index.handler
+      ReservedConcurrentExecutions: !If [ReservedConcurrencyEnabled, 2, !Ref AWS::NoValue]
+      Environment:
+        Variables:
+          FEEDBACK_TABLE_NAME: !Ref FeedbackTable
+          SECURITY_TABLE_NAME: !Ref SecurityTable
+          ALLOWED_ORIGIN: !If [HasCustomDomain, !Sub "https://${CustomDomainName}", ""]
+      Policies:
+        - Statement:
+            - Sid: ReadAndCreateFeedback
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+              Resource: !GetAtt FeedbackTable.Arn
+            - Sid: ReadSessionsAndUpdateFeedbackRateLimits
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:UpdateItem
+              Resource: !GetAtt SecurityTable.Arn
+
+  FeedbackFunctionUrl:
+    Type: AWS::Lambda::Url
+    Properties:
+      AuthType: AWS_IAM
+      InvokeMode: BUFFERED
+      TargetFunctionArn: !GetAtt FeedbackFunction.Arn
+
+  FeedbackFunctionUrlPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunctionUrl
+      FunctionName: !Ref FeedbackFunction
+      FunctionUrlAuthType: AWS_IAM
+      Principal: cloudfront.amazonaws.com
+      SourceAccount: !Ref AWS::AccountId
+      SourceArn: !Sub "arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${SiteDistribution}"
+
+  FeedbackFunctionInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref FeedbackFunction
+      InvokedViaFunctionUrl: true
+      Principal: cloudfront.amazonaws.com
+      SourceAccount: !Ref AWS::AccountId
+      SourceArn: !Sub "arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${SiteDistribution}"
+
+  FeedbackLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-feedback"
+      RetentionInDays: 14
+
+  FeedbackInvocationAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Notify if feedback traffic spikes abnormally; application rate limits remain active
+      Namespace: AWS/Lambda
+      MetricName: Invocations
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref FeedbackFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 300
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref OperationalAlertTopic]
+
+  FeedbackHttp5xxAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Notify when the feedback Function URL returns an HTTP 5xx response, including handled application errors
+      Namespace: AWS/Lambda
+      MetricName: Url5xxCount
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref FeedbackFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref OperationalAlertTopic]
+
+  # ---- Alert routing: operational alerts by email, security alarms to the guardian -----------------------------------
+
+  OperationalAlertTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub "${AWS::StackName}-operational-alerts"
+
+  OperationalAlertTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics: [!Ref OperationalAlertTopic]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowCloudWatchAlarmPublish
+            Effect: Allow
+            Principal:
+              Service: cloudwatch.amazonaws.com
+            Action: sns:Publish
+            Resource: !Ref OperationalAlertTopic
+            Condition:
+              StringEquals:
+                AWS:SourceAccount: !Ref AWS::AccountId
+          - Sid: AllowCostAnomalyDetectionPublish
+            Effect: Allow
+            Principal:
+              Service: costalerts.amazonaws.com
+            Action: sns:Publish
+            Resource: !Ref OperationalAlertTopic
+            Condition:
+              StringEquals:
+                AWS:SourceAccount: !Ref AWS::AccountId
+
+  OperationalAlertEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasBudgetAlertEmail
+    Properties:
+      TopicArn: !Ref OperationalAlertTopic
+      Protocol: email
+      Endpoint: !Ref BudgetAlertEmail
+
+  SecurityAlarmTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub "${AWS::StackName}-security-stop"
+
+  SecurityAlarmTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics: [!Ref SecurityAlarmTopic]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowCloudWatchAlarmPublish
+            Effect: Allow
+            Principal:
+              Service: cloudwatch.amazonaws.com
+            Action: sns:Publish
+            Resource: !Ref SecurityAlarmTopic
+            Condition:
+              StringEquals:
+                AWS:SourceAccount: !Ref AWS::AccountId
+
+  SecurityAlarmEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasBudgetAlertEmail
+    Properties:
+      TopicArn: !Ref SecurityAlarmTopic
+      Protocol: email
+      Endpoint: !Ref BudgetAlertEmail
+
+  # ---- Emergency stop: the guardian sets reserved concurrency to 0 on the public functions ---------------------------
+
+  GuardianProcessingFailureQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      SqsManagedSseEnabled: true
+      MessageRetentionPeriod: 1209600
+      Tags:
+        - Key: Application
+          Value: haishin-lamp
+
+  GuardianDeliveryFailureQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      SqsManagedSseEnabled: true
+      MessageRetentionPeriod: 1209600
+      Tags:
+        - Key: Application
+          Value: haishin-lamp
+
+  GuardianFailureQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues:
+        - !Ref GuardianProcessingFailureQueue
+        - !Ref GuardianDeliveryFailureQueue
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowSecurityTopicDeliveryFailures
+            Effect: Allow
+            Principal:
+              Service: sns.amazonaws.com
+            Action: sqs:SendMessage
+            Resource: !GetAtt GuardianDeliveryFailureQueue.Arn
+            Condition:
+              ArnEquals:
+                aws:SourceArn: !Ref SecurityAlarmTopic
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+          - Sid: DenyInsecureTransportToProcessingQueue
+            Effect: Deny
+            Principal: "*"
+            Action: sqs:*
+            Resource: !GetAtt GuardianProcessingFailureQueue.Arn
+            Condition:
+              Bool:
+                aws:SecureTransport: false
+          - Sid: DenyInsecureTransportToDeliveryQueue
+            Effect: Deny
+            Principal: "*"
+            Action: sqs:*
+            Resource: !GetAtt GuardianDeliveryFailureQueue.Arn
+            Condition:
+              Bool:
+                aws:SecureTransport: false
+
+  GuardianFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-security-guardian"
+      CodeUri: backend/
+      Handler: guardian/index.handler
+      ReservedConcurrentExecutions: !If [ReservedConcurrencyEnabled, 1, !Ref AWS::NoValue]
+      DeadLetterQueue:
+        Type: SQS
+        TargetArn: !GetAtt GuardianProcessingFailureQueue.Arn
+      EventInvokeConfig:
+        MaximumEventAgeInSeconds: 900
+        MaximumRetryAttempts: 2
+      Environment:
+        Variables:
+          PROTECTED_FUNCTIONS: !If
+            - CloudSyncEnabled
+            - !Sub "${AuthFunction},${FeedbackFunction},${SyncFunction},${StatusFunction},${ResendWebhookFunction}"
+            - !Sub "${AuthFunction},${FeedbackFunction},${StatusFunction},${ResendWebhookFunction}"
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: lambda:PutFunctionConcurrency
+              Resource:
+                - !GetAtt AuthFunction.Arn
+                - !GetAtt FeedbackFunction.Arn
+                - !GetAtt StatusFunction.Arn
+                - !GetAtt ResendWebhookFunction.Arn
+                - !If [CloudSyncEnabled, !GetAtt SyncFunction.Arn, !Ref AWS::NoValue]
+      Events:
+        SecurityAlarm:
+          Type: SNS
+          Properties:
+            Topic: !Ref SecurityAlarmTopic
+            RedrivePolicy:
+              deadLetterTargetArn: !GetAtt GuardianDeliveryFailureQueue.Arn
+
+  GuardianLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-security-guardian"
+      RetentionInDays: 14
+
+  GuardianErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Notify when the security guardian fails to apply the emergency stop
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref GuardianFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref OperationalAlertTopic]
+
+  GuardianDeadLetterErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Notify when Lambda cannot retain a failed security guardian event
+      Namespace: AWS/Lambda
+      MetricName: DeadLetterErrors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref GuardianFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref OperationalAlertTopic]
+
+  GuardianProcessingFailureQueueAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: A security guardian event failed after Lambda accepted it
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt GuardianProcessingFailureQueue.QueueName
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref OperationalAlertTopic]
+
+  GuardianDeliveryFailureQueueAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: SNS could not deliver a security alarm to the guardian Lambda
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt GuardianDeliveryFailureQueue.QueueName
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref OperationalAlertTopic]
+
+  # ---- Cost: monthly budget alerts -----------------------------------------------------------------------------------
+
+  MonthlyCostBudget:
+    Type: AWS::Budgets::Budget
+    Condition: HasBudgetAlertEmail
+    Properties:
+      Budget:
+        BudgetLimit:
+          Amount: !Ref MonthlyBudgetUsd
+          Unit: USD
+        BudgetType: COST
+        TimeUnit: MONTHLY
+      NotificationsWithSubscribers:
+        - Notification:
+            ComparisonOperator: GREATER_THAN
+            NotificationType: ACTUAL
+            Threshold: 10
+            ThresholdType: ABSOLUTE_VALUE
+          Subscribers:
+            - Address: !Ref BudgetAlertEmail
+              SubscriptionType: EMAIL
+        - Notification:
+            ComparisonOperator: GREATER_THAN
+            NotificationType: ACTUAL
+            Threshold: 15
+            ThresholdType: ABSOLUTE_VALUE
+          Subscribers:
+            - Address: !Ref BudgetAlertEmail
+              SubscriptionType: EMAIL
+        - Notification:
+            ComparisonOperator: GREATER_THAN
+            NotificationType: ACTUAL
+            Threshold: 20
+            ThresholdType: ABSOLUTE_VALUE
+          Subscribers:
+            - Address: !Ref BudgetAlertEmail
+              SubscriptionType: EMAIL
+        - Notification:
+            ComparisonOperator: GREATER_THAN
+            NotificationType: ACTUAL
+            Threshold: 25
+            ThresholdType: ABSOLUTE_VALUE
+          Subscribers:
+            - Address: !Ref BudgetAlertEmail
+              SubscriptionType: EMAIL
+        - Notification:
+            ComparisonOperator: GREATER_THAN
+            NotificationType: ACTUAL
+            Threshold: 30
+            ThresholdType: ABSOLUTE_VALUE
+          Subscribers:
+            - Address: !Ref BudgetAlertEmail
+              SubscriptionType: EMAIL
+        - Notification:
+            ComparisonOperator: GREATER_THAN
+            NotificationType: ACTUAL
+            Threshold: 40
+            ThresholdType: ABSOLUTE_VALUE
+          Subscribers:
+            - Address: !Ref BudgetAlertEmail
+              SubscriptionType: EMAIL
+        - Notification:
+            ComparisonOperator: GREATER_THAN
+            NotificationType: ACTUAL
+            Threshold: 50
+            ThresholdType: ABSOLUTE_VALUE
+          Subscribers:
+            - Address: !Ref BudgetAlertEmail
+              SubscriptionType: EMAIL
+
+Outputs:
+  PwaUrl:
+    Description: Public PWA URL and the only supported API entry point
+    Value: !If
+      - HasCustomDomain
+      - !Sub "https://${CustomDomainName}"
+      - !Sub "https://${SiteDistribution.DomainName}"
+  ApiUrl:
+    Description: Same-origin API base URL
+    Value: !If
+      - HasCustomDomain
+      - !Sub "https://${CustomDomainName}"
+      - !Sub "https://${SiteDistribution.DomainName}"
+  CloudFrontUrl:
+    Description: CloudFront default URL retained for diagnostics
+    Value: !Sub "https://${SiteDistribution.DomainName}"
+  OperationalAlertTopicArn:
+    Description: Confirmed SNS topic used for operational and immediate cost anomaly alerts
+    Value: !Ref OperationalAlertTopic
+  SiteBucketName:
+    Value: !Ref SiteBucket
+  CloudFrontAccessLogBucketName:
+    Condition: CloudFrontAccessLogsEnabled
+    Value: !Ref CloudFrontAccessLogBucket
+  DistributionId:
+    Value: !Ref SiteDistribution
+  GuardianFunctionName:
+    Value: !Ref GuardianFunction
+  GuardianProcessingFailureQueueUrl:
+    Value: !Ref GuardianProcessingFailureQueue
+  GuardianDeliveryFailureQueueUrl:
+    Value: !Ref GuardianDeliveryFailureQueue
+  FeedbackTableName:
+    Value: !Ref FeedbackTable
+  SecurityTableName:
+    Value: !Ref SecurityTable
+  AuthFunctionName:
+    Value: !Ref AuthFunction
+  AuthEmailDailyLimit:
+    Description: Hard application limit below the Resend free-plan daily quota
+    Value: !Ref AuthEmailDailyLimit
+  ResendEmailSenderFunctionName:
+    Value: !Ref ResendEmailSenderFunction
+  ResendWebhookFunctionName:
+    Value: !Ref ResendWebhookFunction
+  ResendWebhookUrl:
+    Description: Register this signed, direct HTTPS endpoint for Resend email delivery webhooks
+    Value: !GetAtt ResendWebhookFunctionUrl.FunctionUrl
+  UnconfirmedUserCleanupFunctionName:
+    Value: !Ref UnconfirmedUserCleanupFunction
+  CognitoAdminAccountStateFunctionName:
+    Value: !Ref CognitoAdminAccountStateFunction
+  CognitoAdminAccountStateFailureQueueUrl:
+    Value: !Ref CognitoAdminAccountStateFailureQueue
+  AuthEmailKmsKeyArn:
+    Value: !GetAtt AuthEmailKmsKey.Arn
+  FeedbackFunctionName:
+    Value: !Ref FeedbackFunction
+  SyncApiUrl:
+    Condition: CloudSyncEnabled
+    Description: Same-origin sync API base URL
+    Value: !If
+      - HasCustomDomain
+      - !Sub "https://${CustomDomainName}"
+      - !Sub "https://${SiteDistribution.DomainName}"
+  SyncUserPoolId:
+    Value: !Ref SyncUserPool
+  SyncTableName:
+    Condition: CloudSyncEnabled
+    Value: !Ref SyncTable
+  SyncFunctionName:
+    Condition: CloudSyncEnabled
+    Value: !Ref SyncFunction
+  StatusFunctionName:
+    Value: !Ref StatusFunction
+  StatusTableName:
+    Value: !Ref StatusTable
